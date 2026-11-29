@@ -97,3 +97,11 @@ Key options:
   - `font_family`, `mono_font_family`, `font_size`, and `#RRGGBB` / `#RRGGBBAA` hex colors (hot-reloaded automatically when saved).
 - **Updates (`[update]`):**
   - `check_updates = true` checks GitHub Releases once on startup via WinHTTP, shows a tray notification when a new version is published, and updates in one click (automatically skipped on MSIX/Store builds).
+
+---
+
+## License
+
+Copyright (C) 2026 Vagner Lopes
+
+Velvet is free software licensed under the **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)** — see [LICENSE](LICENSE) for details.

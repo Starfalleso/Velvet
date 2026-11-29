@@ -2,6 +2,7 @@
 name = "velvet"
 version = "0.1.0"
 edition = "2021"
+license = "GPL-3.0-or-later"
 description = "Velvet — Fast, lightweight Windows 11 app launcher built with GPUI"
 
 [dependencies]
