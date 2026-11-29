@@ -1,6 +1,37 @@
-# Velvet
+<p align="center">
+  <img src="assets/velvet.png" width="112" alt="Velvet logo" />
+</p>
 
-A fast, lightweight Windows 11 app launcher built in Rust with **GPUI**.
+<h1 align="center">Velvet</h1>
+
+<p align="center">
+  <strong>A fast, lightweight Windows 11 app launcher built in Rust with GPUI.</strong>
+</p>
+
+<p align="center">
+  <a href="https://github.com/Starfalleso/Velvet/releases/latest">
+    <img src="https://img.shields.io/github/v/release/Starfalleso/Velvet?style=flat-square&color=5865F2" alt="Latest Release" />
+  </a>
+  <a href="LICENSE">
+    <img src="https://img.shields.io/badge/license-GPL--3.0--or--later-5865F2?style=flat-square" alt="License: GPL-3.0-or-later" />
+  </a>
+  <img src="https://img.shields.io/badge/platform-Windows%2011%20x64-1E222B?style=flat-square" alt="Platform: Windows 11 x64" />
+  <img src="https://img.shields.io/badge/built%20with-Rust%20%2B%20GPUI-1E222B?style=flat-square" alt="Built with Rust + GPUI" />
+</p>
+
+<p align="center">
+  <a href="https://github.com/Starfalleso/Velvet/releases/latest"><b>Download</b></a> •
+  <a href="#features">Features</a> •
+  <a href="#shortcuts--controls">Shortcuts</a> •
+  <a href="#build--installer">Build & Installer</a> •
+  <a href="#3-configure-configtoml">Configuration</a>
+</p>
+
+<p align="center">
+  <img src="packaging/store/DesktopScreenshot1-1920x1080.png" width="760" alt="Velvet app launcher preview" />
+</p>
+
+---
 
 ## Features
 - **Instant Toggle & Single-Instance IPC:** Runs quietly in the system tray so toggling via hotkey or `--toggle` opens immediately with no cold-start flash.
