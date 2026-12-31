@@ -9,7 +9,7 @@
   <Identity
     Name="LopoStudio.VelvetAppLauncher"
     Publisher="CN=784B5ABE-9D26-4B95-8B3E-03D95DAA6298"
-    Version="0.1.0.0"
+    Version="2.0.0.0"
     ProcessorArchitecture="x64" />
 
   <Properties>

@@ -1,5 +1,5 @@
 #define MyAppName "Velvet"
-#define MyAppVersion "0.1.0"
+#define MyAppVersion "2.0.0"
 #define MyAppPublisher "Starfalleso"
 #define MyAppURL "https://github.com/Starfalleso/Velvet"
 #define MyAppExeName "velvet.exe"

@@ -1,18 +1,23 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod autostart;
+mod clipboard;
 mod commands;
 mod config;
 mod icons;
 mod indexer;
 mod ipc;
 mod math;
+mod ports;
 mod search;
+mod storage;
 mod taskbar;
 mod themes;
+mod timers;
 mod ui;
 mod updater;
 mod usage;
+mod weather;
 mod win_hooks;
 mod win_window;
 mod yasb_setup;
@@ -225,6 +230,7 @@ fn main() {
     ipc::spawn_ipc_server(cmd_tx.clone());
     config::spawn_config_watcher(config_path.clone(), cmd_tx.clone());
     let hooks_handle = win_hooks::spawn(&config, cmd_tx.clone());
+    clipboard::spawn_watcher(config.clipboard.clone(), cmd_tx.clone());
     spawn_indexer_thread(config.search.clone(), cmd_tx.clone());
     indexer::spawn_start_menu_watcher(cmd_tx.clone(), config.search.clone());
     if config.update.check_updates && !updater::is_packaged_msix() {
@@ -323,6 +329,49 @@ fn main() {
                             view.hide(cx);
                         });
                     }
+                    AppCommand::OpenClipboard => {
+                        let _ = window_handle.update(cx, |view, window, cx| {
+                            view.open_clipboard_view(window, cx);
+                        });
+                    }
+                    AppCommand::OpenStorage => {
+                        let _ = window_handle.update(cx, |view, window, cx| {
+                            view.open_storage_view(window, cx);
+                        });
+                    }
+                    AppCommand::OpenPorts => {
+                        let _ = window_handle.update(cx, |view, window, cx| {
+                            view.open_ports_view(window, cx);
+                        });
+                    }
+                    AppCommand::OpenTimers => {
+                        let _ = window_handle.update(cx, |view, window, cx| {
+                            view.open_timers_view(window, cx);
+                        });
+                    }
+                    AppCommand::OpenWeather => {
+                        let _ = window_handle.update(cx, |view, window, cx| {
+                            view.open_weather_view(window, cx);
+                        });
+                    }
+                    AppCommand::StorageScanned(snap) => {
+                        let _ = window_handle.update(cx, |view, _window, cx| {
+                            view.on_storage_scanned(snap, cx);
+                        });
+                    }
+                    AppCommand::ClipboardUpdated => {
+                        let _ = window_handle.update(cx, |view, _window, cx| {
+                            view.on_clipboard_updated(cx);
+                        });
+                    }
+                    AppCommand::WeatherLoaded(res) => {
+                        let _ = window_handle.update(cx, |view, _window, cx| {
+                            view.on_weather_loaded(res, cx);
+                        });
+                    }
+                    AppCommand::ShowNotification { title, body } => {
+                        win_hooks::show_notification(title, body);
+                    }
                     AppCommand::ReloadApps => {
                         let _ = window_handle.update(cx, |view, _window, cx| {
                             view.set_indexing(true, cx);
@@ -339,7 +388,11 @@ fn main() {
                         });
                     }
                     AppCommand::ReloadConfig(cfg) => {
-                        hooks_handle.set_intercept_win_key(cfg.hotkeys.intercept_win_key);
+                        win_hooks::set_intercept_lone_win(cfg.hotkeys.intercept_win_key);
+                        win_hooks::set_intercept_win_v(cfg.hotkeys.intercept_win_v);
+                        hooks_handle.set_intercept_win_key(
+                            cfg.hotkeys.intercept_win_key || cfg.hotkeys.intercept_win_v,
+                        );
                         win_hooks::set_max_tap_ms(cfg.hotkeys.win_key_max_tap_ms);
                         win_hooks::set_active_theme_from_config(&cfg.theme);
                         let _ = window_handle.update(cx, |view, _window, cx| {
@@ -357,6 +410,7 @@ fn main() {
                             enabled_res = Some(view.toggle_win_key_hook(cx));
                         });
                         if let Some(enabled) = enabled_res {
+                            win_hooks::set_intercept_lone_win(enabled);
                             hooks_handle.set_intercept_win_key(enabled);
                         }
                     }

@@ -7,11 +7,122 @@ pub struct MathResult {
     pub value: f64,
 }
 
-/// Attempts to evaluate a user search query as a mathematical expression.
-///
-/// To avoid hijacking normal app searches like `"2026"` or `"7zip"`, an expression
-/// is only evaluated if it starts with `=` or contains at least one explicit
-/// operator/function/parenthesis.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ColorResult {
+    pub input: String,
+    pub hex: String,
+    pub rgb: String,
+    pub hsl: String,
+    pub rgba: [f32; 4],
+}
+
+/// Attempts to parse `#RGB`, `#RRGGBB`, `#RRGGBBAA`, or `rgb(r, g, b)` into Hex/RGB/HSL.
+pub fn try_parse_color(input: &str) -> Option<ColorResult> {
+    let t = input.trim();
+    if t.is_empty() {
+        return None;
+    }
+
+    let (r, g, b, a) = if let Some(hex) = t.strip_prefix('#') {
+        match hex.len() {
+            3 => {
+                let r = u8::from_str_radix(&hex[0..1].repeat(2), 16).ok()?;
+                let g = u8::from_str_radix(&hex[1..2].repeat(2), 16).ok()?;
+                let b = u8::from_str_radix(&hex[2..3].repeat(2), 16).ok()?;
+                (r, g, b, 255u8)
+            }
+            6 => {
+                let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+                let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+                let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+                (r, g, b, 255u8)
+            }
+            8 => {
+                let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+                let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+                let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+                let a = u8::from_str_radix(&hex[6..8], 16).ok()?;
+                (r, g, b, a)
+            }
+            _ => return None,
+        }
+    } else if let Some(inner) = t
+        .strip_prefix("rgb(")
+        .or_else(|| t.strip_prefix("RGB("))
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        let parts: Vec<&str> = inner.split(',').map(|s| s.trim()).collect();
+        if parts.len() != 3 {
+            return None;
+        }
+        let r = parts[0].parse::<u8>().ok()?;
+        let g = parts[1].parse::<u8>().ok()?;
+        let b = parts[2].parse::<u8>().ok()?;
+        (r, g, b, 255u8)
+    } else {
+        return None;
+    };
+
+    let hex_str = if a == 255 {
+        format!("#{r:02X}{g:02X}{b:02X}")
+    } else {
+        format!("#{r:02X}{g:02X}{b:02X}{a:02X}")
+    };
+    let rgb_str = format!("rgb({r}, {g}, {b})");
+    let (h, s, l) = rgb_to_hsl(r, g, b);
+    let hsl_str = format!("hsl({h:.0}, {s:.0}%, {l:.0}%)");
+
+    Some(ColorResult {
+        input: t.to_string(),
+        hex: hex_str,
+        rgb: rgb_str,
+        hsl: hsl_str,
+        rgba: [
+            r as f32 / 255.0,
+            g as f32 / 255.0,
+            b as f32 / 255.0,
+            a as f32 / 255.0,
+        ],
+    })
+}
+
+pub fn parse_color_hex(input: &str) -> Option<String> {
+    try_parse_color(input).map(|c| c.hex)
+}
+
+fn rgb_to_hsl(r: u8, g: u8, b: u8) -> (f32, f32, f32) {
+    let rf = r as f32 / 255.0;
+    let gf = g as f32 / 255.0;
+    let bf = b as f32 / 255.0;
+    let max = rf.max(gf).max(bf);
+    let min = rf.min(gf).min(bf);
+    let delta = max - min;
+    let l = (max + min) / 2.0;
+
+    if delta < 1e-6 {
+        return (0.0, 0.0, l * 100.0);
+    }
+
+    let s = if l > 0.5 {
+        delta / (2.0 - max - min)
+    } else {
+        delta / (max + min)
+    };
+
+    let h = if (max - rf).abs() < 1e-6 {
+        ((gf - bf) / delta + if gf < bf { 6.0 } else { 0.0 }) * 60.0
+    } else if (max - gf).abs() < 1e-6 {
+        ((bf - rf) / delta + 2.0) * 60.0
+    } else {
+        ((rf - gf) / delta + 4.0) * 60.0
+    };
+
+    (h, s * 100.0, l * 100.0)
+}
+
+/// Attempts to evaluate a user search query as a mathematical expression,
+/// natural-language percentage (`20% off 150`, `15% of 80`), or unit/base conversion
+/// (`100 km to mi`, `72 f to c`, `255 to hex`).
 pub fn try_eval(input: &str) -> Option<MathResult> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
@@ -26,6 +137,13 @@ pub fn try_eval(input: &str) -> Option<MathResult> {
 
     if expr_str.is_empty() {
         return None;
+    }
+
+    if let Some(nl) = try_natural_percent(expr_str) {
+        return Some(nl);
+    }
+    if let Some(conv) = try_unit_conversion(expr_str) {
+        return Some(conv);
     }
 
     let tokens = tokenize(expr_str)?;
@@ -48,6 +166,142 @@ pub fn try_eval(input: &str) -> Option<MathResult> {
         expression: expr_str.to_string(),
         formatted,
         value,
+    })
+}
+
+fn parse_num_token(s: &str) -> Option<f64> {
+    let clean: String = s.trim().chars().filter(|&c| c != '_' && c != ',').collect();
+    if let Some(hex) = clean.strip_prefix("0x").or_else(|| clean.strip_prefix("0X")) {
+        return u64::from_str_radix(hex, 16).ok().map(|n| n as f64);
+    }
+    clean.parse::<f64>().ok()
+}
+
+/// Supports:
+/// - `20% off 150` -> `120`
+/// - `15% of 80` -> `12`
+/// - `10% on 100` -> `110`
+/// - `add 20% to 50` -> `60`
+fn try_natural_percent(expr: &str) -> Option<MathResult> {
+    let lower = expr.to_ascii_lowercase();
+    let words: Vec<&str> = lower.split_whitespace().collect();
+    if words.len() == 3 {
+        if let Some(pct) = words[0].strip_suffix('%').and_then(parse_num_token) {
+            let base = parse_num_token(words[2])?;
+            let val = match words[1] {
+                "off" => base * (1.0 - pct / 100.0),
+                "of" => base * (pct / 100.0),
+                "on" | "plus" => base * (1.0 + pct / 100.0),
+                _ => return None,
+            };
+            if val.is_finite() {
+                return Some(MathResult {
+                    expression: expr.to_string(),
+                    formatted: format_number(val),
+                    value: val,
+                });
+            }
+        }
+    } else if words.len() == 4 && words[0] == "add" && words[2] == "to" {
+        if let Some(pct) = words[1].strip_suffix('%').and_then(parse_num_token) {
+            let base = parse_num_token(words[3])?;
+            let val = base * (1.0 + pct / 100.0);
+            if val.is_finite() {
+                return Some(MathResult {
+                    expression: expr.to_string(),
+                    formatted: format_number(val),
+                    value: val,
+                });
+            }
+        }
+    }
+    None
+}
+
+/// Supports: `<value> <from> to|in <to>` (length, weight, temp, speed, data, hex/dec/bin).
+fn try_unit_conversion(expr: &str) -> Option<MathResult> {
+    let lower = expr.to_ascii_lowercase();
+    let words: Vec<&str> = lower.split_whitespace().collect();
+
+    // Allow either `"100 km to mi"` (4 words) or `"100km to mi"` (3 words)
+    let (val, from, to) = if words.len() == 4 && (words[2] == "to" || words[2] == "in") {
+        (parse_num_token(words[0])?, words[1], words[3])
+    } else if words.len() == 3 && (words[1] == "to" || words[1] == "in") {
+        let first = words[0];
+        if first.starts_with("0x") || first.starts_with("0X") {
+            (parse_num_token(first)?, "dec", words[2])
+        } else {
+            let split = first.find(|c: char| c.is_ascii_alphabetic())?;
+            (parse_num_token(&first[..split])?, &first[split..], words[2])
+        }
+    } else {
+        return None;
+    };
+
+    // Base conversions
+    if matches!(to, "hex" | "0x") && from == "dec" || (words.len() == 3 && words[2] == "hex") {
+        let n = val.round() as i64;
+        return Some(MathResult {
+            expression: expr.to_string(),
+            formatted: format!("0x{n:X}"),
+            value: val,
+        });
+    }
+    if to == "dec" && (from == "hex" || words[0].starts_with("0x")) {
+        return Some(MathResult {
+            expression: expr.to_string(),
+            formatted: format_number(val),
+            value: val,
+        });
+    }
+    if to == "bin" {
+        let n = val.round() as u64;
+        return Some(MathResult {
+            expression: expr.to_string(),
+            formatted: format!("0b{n:b}"),
+            value: val,
+        });
+    }
+
+    // Temperature
+    let (converted, suffix) = match (from, to) {
+        ("c" | "celsius", "f" | "fahrenheit") => (val * 9.0 / 5.0 + 32.0, "°F"),
+        ("f" | "fahrenheit", "c" | "celsius") => ((val - 32.0) * 5.0 / 9.0, "°C"),
+        ("c" | "celsius", "k" | "kelvin") => (val + 273.15, "K"),
+        ("k" | "kelvin", "c" | "celsius") => (val - 273.15, "°C"),
+        // Length
+        ("km", "mi" | "miles") => (val * 0.621371, "mi"),
+        ("mi" | "miles", "km") => (val * 1.60934, "km"),
+        ("m", "ft" | "feet") => (val * 3.28084, "ft"),
+        ("ft" | "feet", "m") => (val * 0.3048, "m"),
+        ("cm", "in" | "inch" | "inches") => (val / 2.54, "in"),
+        ("in" | "inch" | "inches", "cm") => (val * 2.54, "cm"),
+        // Weight
+        ("kg", "lb" | "lbs") => (val * 2.20462, "lb"),
+        ("lb" | "lbs", "kg") => (val * 0.453592, "kg"),
+        ("g", "oz") => (val * 0.035274, "oz"),
+        ("oz", "g") => (val * 28.3495, "g"),
+        // Speed
+        ("mph", "kmh" | "kph") => (val * 1.60934, "km/h"),
+        ("kmh" | "kph", "mph") => (val * 0.621371, "mph"),
+        // Data
+        ("kb", "mb") => (val / 1024.0, "MB"),
+        ("mb", "gb") => (val / 1024.0, "GB"),
+        ("gb", "tb") => (val / 1024.0, "TB"),
+        ("gb", "mb") => (val * 1024.0, "MB"),
+        ("tb", "gb") => (val * 1024.0, "GB"),
+        ("mb", "kb") => (val * 1024.0, "KB"),
+        _ => return None,
+    };
+
+    if !converted.is_finite() {
+        return None;
+    }
+
+    Some(MathResult {
+        expression: expr.to_string(),
+        formatted: format!("{} {suffix}", format_number(converted)),
+        value: converted,
     })
 }
 

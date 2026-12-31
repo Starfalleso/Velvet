@@ -10,19 +10,35 @@ use gpui::{
     Task, TextRun, UniformListScrollHandle, Window,
 };
 
+use crate::clipboard::{self, ClipItem};
 use crate::commands::AppCommand;
 use crate::config::{self, Config, ResolvedTheme};
-use crate::indexer::{self, AppCategory, IndexedApp, SystemActionKind};
+use crate::indexer::{self, AppCategory, IndexedApp, LaunchTarget, SystemActionKind};
+use crate::ports::{self, PortProcessEntry};
 use crate::search::{SearchEngine, SearchItem, SearchResult};
+use crate::storage::{self, StorageSnapshot};
 use crate::taskbar;
 use crate::themes::{self, ThemeChoice};
+use crate::timers::{self, TimerStore};
+use crate::ui::subviews::{self, ActionEntry};
 use crate::usage::UsageStore;
+use crate::weather::{self, WeatherData};
 use crate::win_hooks;
 use crate::win_window;
 
 /// Exact window-relative X coordinate where search query text begins
 /// (`WINDOW_PAD_X` + 1px border + 19px padding + 22px icon + 10px gap).
 const INPUT_TEXT_X: f32 = win_window::WINDOW_PAD_X + 1.0 + 19.0 + 22.0 + 10.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveView {
+    Home,
+    Storage,
+    Ports,
+    Clipboard,
+    Timers,
+    Weather,
+}
 
 #[derive(Debug, Clone, Copy)]
 enum AnimState {
@@ -49,6 +65,7 @@ pub struct LauncherView {
     anim: AnimState,
     last_shown_at: Option<Instant>,
     hwnd: Option<isize>,
+    prev_foreground_hwnd: isize,
     focus_handle: FocusHandle,
     scroll_handle: UniformListScrollHandle,
     cmd_tx: Sender<AppCommand>,
@@ -58,6 +75,24 @@ pub struct LauncherView {
     caret_visible: bool,
     caret_epoch: u64,
     _blink_task: Option<Task<()>>,
+    active_view: ActiveView,
+    subview_selected: usize,
+    actions_open: bool,
+    actions_filter: String,
+    actions_selected: usize,
+    storage_stack: Vec<PathBuf>,
+    storage_snapshot: Option<StorageSnapshot>,
+    storage_scanning: bool,
+    ports_list: Vec<PortProcessEntry>,
+    procs_list: Vec<PortProcessEntry>,
+    ports_show_procs: bool,
+    clip_items: Vec<ClipItem>,
+    timer_store: TimerStore,
+    _timer_tick_task: Option<Task<()>>,
+    weather_data: Option<WeatherData>,
+    weather_error: Option<String>,
+    weather_loading: bool,
+    weather_fahrenheit: bool,
 }
 
 impl LauncherView {
@@ -86,6 +121,12 @@ impl LauncherView {
         })
         .detach();
 
+        let yasb_wx = weather::read_yasb_weather_config();
+        let weather_fahrenheit = if !config.weather.unit.trim().is_empty() {
+            config.weather.unit.eq_ignore_ascii_case("F")
+        } else {
+            yasb_wx.is_fahrenheit.unwrap_or(false)
+        };
         let mut view = Self {
             config,
             config_path,
@@ -104,6 +145,7 @@ impl LauncherView {
             anim: AnimState::Idle,
             last_shown_at: None,
             hwnd,
+            prev_foreground_hwnd: 0,
             focus_handle,
             scroll_handle: UniformListScrollHandle::new(),
             cmd_tx,
@@ -113,6 +155,24 @@ impl LauncherView {
             caret_visible: true,
             caret_epoch: 0,
             _blink_task: None,
+            active_view: ActiveView::Home,
+            subview_selected: 0,
+            actions_open: false,
+            actions_filter: String::new(),
+            actions_selected: 0,
+            storage_stack: Vec::new(),
+            storage_snapshot: None,
+            storage_scanning: false,
+            ports_list: Vec::new(),
+            procs_list: Vec::new(),
+            ports_show_procs: false,
+            clip_items: Vec::new(),
+            timer_store: TimerStore::default(),
+            _timer_tick_task: None,
+            weather_data: None,
+            weather_error: None,
+            weather_loading: false,
+            weather_fahrenheit,
         };
         view.recompute_results();
         view
@@ -122,6 +182,9 @@ impl LauncherView {
         self.apps = Arc::new(apps.into_iter().map(Arc::new).collect());
         self.indexing = false;
         self.recompute_results();
+        if !self.is_visible {
+            win_window::trim_working_set();
+        }
         cx.notify();
     }
 
@@ -139,12 +202,18 @@ impl LauncherView {
     }
 
     pub fn show(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.prev_foreground_hwnd = win_window::get_foreground_hwnd();
         self.query.clear();
         self.cursor = 0;
         self.selection_anchor = None;
         self.selecting_text = false;
         self.input_scroll_x = 0.0;
         self.pending_power_confirm = None;
+        self.active_view = ActiveView::Home;
+        self.actions_open = false;
+        self.actions_filter.clear();
+        self.actions_selected = 0;
+        self.subview_selected = 0;
         self.selected = 0;
         self.status_hint = None;
         self.recompute_results();
@@ -165,6 +234,7 @@ impl LauncherView {
                 self.config.window.width,
                 self.config.window.max_height,
                 self.config.window.top_offset_ratio,
+                &self.config.window.monitor,
             );
         }
 
@@ -191,6 +261,18 @@ impl LauncherView {
         cx.notify();
     }
 
+    fn release_transient_caches(&mut self) {
+        self.ports_list.clear();
+        self.ports_list.shrink_to_fit();
+        self.procs_list.clear();
+        self.procs_list.shrink_to_fit();
+        self.storage_snapshot = None;
+        self.storage_stack.clear();
+        self.storage_stack.shrink_to_fit();
+        self.clip_items.clear();
+        self.clip_items.shrink_to_fit();
+    }
+
     pub fn hide_immediate(&mut self, cx: &mut Context<Self>) {
         win_hooks::set_launcher_visible(false);
         self.is_visible = false;
@@ -198,12 +280,16 @@ impl LauncherView {
         self.selection_anchor = None;
         self.input_scroll_x = 0.0;
         self.pending_power_confirm = None;
+        self.actions_open = false;
+        self.actions_filter.clear();
         self.anim = AnimState::Idle;
         self.caret_epoch = self.caret_epoch.wrapping_add(1);
         self._blink_task = None;
         if let Some(hwnd) = self.hwnd {
             win_window::hide_hwnd(hwnd);
         }
+        self.release_transient_caches();
+        win_window::trim_working_set();
         cx.notify();
     }
 
@@ -290,6 +376,570 @@ impl LauncherView {
         cx.notify();
     }
 
+    pub fn copy_text_and_hint(&mut self, text: &str, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+        self.status_hint = Some((format!("Copied {text}"), Instant::now()));
+        self.hide_immediate(cx);
+    }
+
+    pub fn set_subview_selected(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if self.subview_selected != idx {
+            self.subview_selected = idx;
+            cx.notify();
+        }
+    }
+
+    pub fn set_action_selected(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if self.actions_selected != idx {
+            self.actions_selected = idx;
+            cx.notify();
+        }
+    }
+
+    fn reset_query(&mut self) {
+        self.query.clear();
+        self.cursor = 0;
+        self.selection_anchor = None;
+        self.input_scroll_x = 0.0;
+        self.subview_selected = 0;
+        self.selected = 0;
+    }
+
+    fn ensure_visible_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_visible {
+            self.prev_foreground_hwnd = win_window::get_foreground_hwnd();
+            self.is_visible = true;
+            self.anim = if self.config.window.animation_ms > 0 {
+                AnimState::Opening(Instant::now())
+            } else {
+                AnimState::Idle
+            };
+            self.last_shown_at = Some(Instant::now());
+            win_hooks::set_launcher_visible(true);
+            if let Some(hwnd) = self.hwnd {
+                win_window::center_and_show(
+                    hwnd,
+                    self.config.window.width,
+                    self.config.window.max_height,
+                    self.config.window.top_offset_ratio,
+                    &self.config.window.monitor,
+                );
+            }
+            window.activate_window();
+            window.focus(&self.focus_handle);
+            self.reset_caret_blink(cx);
+        }
+    }
+
+    fn go_back(&mut self, cx: &mut Context<Self>) {
+        if self.actions_open {
+            self.actions_open = false;
+            self.actions_filter.clear();
+            self.actions_selected = 0;
+            cx.notify();
+            return;
+        }
+        if self.active_view == ActiveView::Storage && self.storage_stack.len() > 1 {
+            self.storage_stack.pop();
+            if let Some(dir) = self.storage_stack.last().cloned() {
+                self.reset_query();
+                self.spawn_storage_scan(dir, cx);
+                return;
+            }
+        }
+        self.active_view = ActiveView::Home;
+        self.release_transient_caches();
+        self.reset_query();
+        self.recompute_results();
+        cx.notify();
+    }
+
+    pub fn open_storage_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_visible_window(window, cx);
+        self.actions_open = false;
+        self.active_view = ActiveView::Storage;
+        self.reset_query();
+        let root = storage::default_root();
+        self.storage_stack = vec![root.clone()];
+        self.spawn_storage_scan(root, cx);
+    }
+
+    fn spawn_storage_scan(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        self.storage_scanning = true;
+        let tx = self.cmd_tx.clone();
+        std::thread::Builder::new()
+            .name("velvet-storage-scan".to_string())
+            .spawn(move || {
+                let snap = storage::scan_directory(&dir);
+                let _ = tx.send_blocking(AppCommand::StorageScanned(snap));
+            })
+            .ok();
+        cx.notify();
+    }
+
+    pub fn on_storage_scanned(&mut self, snap: StorageSnapshot, cx: &mut Context<Self>) {
+        self.storage_snapshot = Some(snap);
+        self.storage_scanning = false;
+        self.subview_selected = 0;
+        cx.notify();
+    }
+
+    pub fn activate_storage_row(&mut self, row_i: usize, cx: &mut Context<Self>) {
+        let Some(snap) = &self.storage_snapshot else {
+            return;
+        };
+        let q_lower = self.query.trim().to_ascii_lowercase();
+        let visible: Vec<_> = snap
+            .entries
+            .iter()
+            .filter(|e| q_lower.is_empty() || e.name.to_ascii_lowercase().contains(&q_lower))
+            .take(12)
+            .collect();
+        let Some(entry) = visible.get(row_i) else {
+            return;
+        };
+        let path = entry.path.clone();
+        if entry.is_dir {
+            self.storage_stack.push(path.clone());
+            self.reset_query();
+            self.spawn_storage_scan(path, cx);
+        } else {
+            std::thread::spawn(move || indexer::reveal_in_explorer(&path));
+        }
+    }
+
+    pub fn open_ports_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_visible_window(window, cx);
+        self.actions_open = false;
+        self.active_view = ActiveView::Ports;
+        self.reset_query();
+        self.refresh_ports_data(cx);
+    }
+
+    fn refresh_ports_data(&mut self, cx: &mut Context<Self>) {
+        let (ports_list, procs_list) = ports::list_ports_and_processes();
+        self.ports_list = ports_list;
+        self.procs_list = procs_list;
+        self.subview_selected = 0;
+        cx.notify();
+    }
+
+    pub fn set_ports_mode(&mut self, show_procs: bool, cx: &mut Context<Self>) {
+        self.ports_show_procs = show_procs;
+        self.subview_selected = 0;
+        cx.notify();
+    }
+
+    fn filtered_ports_entries(&self) -> Vec<PortProcessEntry> {
+        let q = self.query.trim().trim_start_matches(':').to_ascii_lowercase();
+        let src = if self.ports_show_procs {
+            &self.procs_list
+        } else {
+            &self.ports_list
+        };
+        src.iter()
+            .filter(|e| {
+                if q.is_empty() {
+                    return true;
+                }
+                e.name.to_ascii_lowercase().contains(&q)
+                    || e.pid.to_string().contains(&q)
+                    || e.port.map(|p| p.to_string().contains(&q)).unwrap_or(false)
+            })
+            .cloned()
+            .collect()
+    }
+
+    pub fn kill_selected_port(&mut self, row_i: usize, as_admin: bool, cx: &mut Context<Self>) {
+        let entries = self.filtered_ports_entries();
+        let Some(entry) = entries.get(row_i) else {
+            return;
+        };
+        let ok = ports::kill_process(entry.pid, as_admin);
+        let msg = if ok {
+            format!("Killed {} (PID {})", entry.name, entry.pid)
+        } else {
+            format!("Access denied for {} — try Shift+↵", entry.name)
+        };
+        self.status_hint = Some((msg, Instant::now()));
+        self.refresh_ports_data(cx);
+    }
+
+    pub fn open_clipboard_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_visible_window(window, cx);
+        self.actions_open = false;
+        self.active_view = ActiveView::Clipboard;
+        self.reset_query();
+        self.clip_items = clipboard::snapshot_items();
+        cx.notify();
+    }
+
+    pub fn on_clipboard_updated(&mut self, cx: &mut Context<Self>) {
+        if self.active_view == ActiveView::Clipboard {
+            self.clip_items = clipboard::snapshot_items();
+            cx.notify();
+        }
+    }
+
+    fn filtered_clip_items(&self) -> Vec<ClipItem> {
+        let q = self.query.trim().to_ascii_lowercase();
+        self.clip_items
+            .iter()
+            .filter(|it| {
+                q.is_empty()
+                    || it.text.to_ascii_lowercase().contains(&q)
+                    || it.source_app.to_ascii_lowercase().contains(&q)
+            })
+            .cloned()
+            .collect()
+    }
+
+    pub fn activate_clipboard_row(
+        &mut self,
+        row_i: usize,
+        plain_only: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let items = self.filtered_clip_items();
+        let Some(it) = items.get(row_i).cloned() else {
+            return;
+        };
+        let prev_hwnd = self.prev_foreground_hwnd;
+        let _ = plain_only;
+        self.hide_immediate(cx);
+        std::thread::spawn(move || {
+            if let Some(dib) = it.image_dib {
+                clipboard::write_dib_to_clipboard(&dib);
+            } else {
+                clipboard::write_text_to_clipboard(&it.text);
+            }
+            win_window::restore_foreground_and_paste(prev_hwnd);
+        });
+    }
+
+    pub fn open_timers_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_visible_window(window, cx);
+        self.actions_open = false;
+        self.active_view = ActiveView::Timers;
+        self.reset_query();
+        self.ensure_timer_ticker(cx);
+        cx.notify();
+    }
+
+    fn ensure_timer_ticker(&mut self, cx: &mut Context<Self>) {
+        if self._timer_tick_task.is_some() {
+            return;
+        }
+        self._timer_tick_task = Some(cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(250))
+                .await;
+            let keep = this
+                .update(cx, |view, cx| {
+                    let finished = view.timer_store.drain_finished();
+                    for label in finished {
+                        let _ = view.cmd_tx.try_send(AppCommand::ShowNotification {
+                            title: "Timer Done".to_string(),
+                            body: label,
+                        });
+                    }
+                    if view.active_view == ActiveView::Timers && view.is_visible {
+                        cx.notify();
+                    }
+                    !view.timer_store.timers.is_empty() || view.active_view == ActiveView::Timers
+                })
+                .unwrap_or(false);
+            if !keep {
+                let _ = this.update(cx, |view, _| view._timer_tick_task = None);
+                break;
+            }
+        }));
+    }
+
+    pub fn start_timer_spec(&mut self, spec: &str, cx: &mut Context<Self>) {
+        if let Some((dur, label)) = timers::parse_timer_spec(spec) {
+            self.timer_store.start(dur, label.clone());
+            self.status_hint = Some((format!("Started {label}"), Instant::now()));
+            self.reset_query();
+            self.ensure_timer_ticker(cx);
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_timer_pause(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.timer_store.toggle_pause(id);
+        cx.notify();
+    }
+
+    pub fn cancel_timer(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.timer_store.cancel(id);
+        cx.notify();
+    }
+
+    pub fn open_weather_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_visible_window(window, cx);
+        self.actions_open = false;
+        self.active_view = ActiveView::Weather;
+        self.reset_query();
+        if self.weather_data.is_none() && !self.weather_loading {
+            let city = weather::effective_default_city(&self.config.weather.default_city);
+            self.fetch_weather_city(city, cx);
+        }
+        cx.notify();
+    }
+
+    fn fetch_weather_city(&mut self, city: String, cx: &mut Context<Self>) {
+        self.weather_loading = true;
+        self.weather_error = None;
+        let tx = self.cmd_tx.clone();
+        let api_key = self.config.weather.api_key.clone();
+        std::thread::Builder::new()
+            .name("velvet-weather".to_string())
+            .spawn(move || {
+                let res = weather::fetch_weather(&city, &api_key).map_err(|e| e.to_string());
+                let _ = tx.send_blocking(AppCommand::WeatherLoaded(res));
+            })
+            .ok();
+        cx.notify();
+    }
+
+    pub fn on_weather_loaded(
+        &mut self,
+        res: Result<WeatherData, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.weather_loading = false;
+        match res {
+            Ok(data) => {
+                if self.config.weather.default_city != data.city {
+                    self.config.weather.default_city = data.city.clone();
+                    let cfg_clone = self.config.clone();
+                    let cfg_path = self.config_path.clone();
+                    std::thread::spawn(move || {
+                        let _ = config::save_config(&cfg_path, &cfg_clone);
+                    });
+                }
+                self.weather_data = Some(data);
+                self.weather_error = None;
+            }
+            Err(err) => {
+                self.weather_error = Some(err);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_weather_unit(&mut self, cx: &mut Context<Self>) {
+        self.weather_fahrenheit = !self.weather_fahrenheit;
+        self.config.weather.unit = if self.weather_fahrenheit {
+            "F".to_string()
+        } else {
+            "C".to_string()
+        };
+        let cfg_clone = self.config.clone();
+        let cfg_path = self.config_path.clone();
+        std::thread::spawn(move || {
+            let _ = config::save_config(&cfg_path, &cfg_clone);
+        });
+        cx.notify();
+    }
+
+    fn build_action_entries(&self) -> Vec<ActionEntry> {
+        let mut list = match self.active_view {
+            ActiveView::Home => match self.results.get(self.selected).map(|r| &r.item) {
+                Some(SearchItem::App(_)) => vec![
+                    ActionEntry { id: "open".into(), label: "Open".into(), shortcut: Some("↵".into()), danger: false },
+                    ActionEntry { id: "admin".into(), label: "Run as Administrator".into(), shortcut: Some("⇧↵".into()), danger: false },
+                    ActionEntry { id: "reveal".into(), label: "Reveal in Explorer".into(), shortcut: None, danger: false },
+                    ActionEntry { id: "pin".into(), label: "Pin / Unpin".into(), shortcut: Some("Ctrl+P".into()), danger: false },
+                    ActionEntry { id: "copy_path".into(), label: "Copy Path".into(), shortcut: None, danger: false },
+                    ActionEntry { id: "kill_app".into(), label: "Force Quit".into(), shortcut: None, danger: true },
+                ],
+                Some(SearchItem::Math(_)) => vec![
+                    ActionEntry { id: "copy".into(), label: "Copy Result".into(), shortcut: Some("↵".into()), danger: false },
+                ],
+                Some(SearchItem::Color(_)) => vec![
+                    ActionEntry { id: "copy_hex".into(), label: "Copy HEX".into(), shortcut: Some("↵".into()), danger: false },
+                    ActionEntry { id: "copy_rgb".into(), label: "Copy RGB".into(), shortcut: None, danger: false },
+                    ActionEntry { id: "copy_hsl".into(), label: "Copy HSL".into(), shortcut: None, danger: false },
+                ],
+                _ => vec![
+                    ActionEntry { id: "open".into(), label: "Run / Open".into(), shortcut: Some("↵".into()), danger: false },
+                    ActionEntry { id: "storage".into(), label: "Open Storage Explorer".into(), shortcut: None, danger: false },
+                    ActionEntry { id: "ports".into(), label: "Open Ports & Processes".into(), shortcut: None, danger: false },
+                    ActionEntry { id: "clipboard".into(), label: "Open Clipboard History".into(), shortcut: None, danger: false },
+                    ActionEntry { id: "timers".into(), label: "Open Timers".into(), shortcut: None, danger: false },
+                    ActionEntry { id: "weather".into(), label: "Open Weather".into(), shortcut: None, danger: false },
+                ],
+            },
+            ActiveView::Storage => vec![
+                ActionEntry { id: "st_explore".into(), label: "Explore / Reveal".into(), shortcut: Some("↵".into()), danger: false },
+                ActionEntry { id: "st_reveal".into(), label: "Reveal in Explorer".into(), shortcut: None, danger: false },
+                ActionEntry { id: "st_copy".into(), label: "Copy Path".into(), shortcut: None, danger: false },
+                ActionEntry { id: "st_back".into(), label: "Parent Folder".into(), shortcut: Some("Esc".into()), danger: false },
+            ],
+            ActiveView::Ports => vec![
+                ActionEntry { id: "pt_kill".into(), label: "Kill Process".into(), shortcut: Some("↵".into()), danger: true },
+                ActionEntry { id: "pt_kill_admin".into(), label: "Force Kill (Admin)".into(), shortcut: Some("⇧↵".into()), danger: true },
+                ActionEntry { id: "pt_copy_pid".into(), label: "Copy PID".into(), shortcut: None, danger: false },
+                ActionEntry { id: "pt_reveal".into(), label: "Reveal Executable".into(), shortcut: None, danger: false },
+                ActionEntry { id: "pt_refresh".into(), label: "Refresh List".into(), shortcut: None, danger: false },
+            ],
+            ActiveView::Clipboard => vec![
+                ActionEntry { id: "cb_paste".into(), label: "Paste".into(), shortcut: Some("↵".into()), danger: false },
+                ActionEntry { id: "cb_pin".into(), label: "Pin / Unpin".into(), shortcut: Some("Ctrl+P".into()), danger: false },
+                ActionEntry { id: "cb_delete".into(), label: "Delete Item".into(), shortcut: Some("Del".into()), danger: true },
+                ActionEntry { id: "cb_clear".into(), label: "Clear Unpinned".into(), shortcut: None, danger: true },
+            ],
+            ActiveView::Timers => vec![
+                ActionEntry { id: "tm_5".into(), label: "Start 5m Timer".into(), shortcut: None, danger: false },
+                ActionEntry { id: "tm_25".into(), label: "Start 25m Pomodoro".into(), shortcut: None, danger: false },
+            ],
+            ActiveView::Weather => vec![
+                ActionEntry { id: "wx_unit".into(), label: "Toggle °C / °F".into(), shortcut: None, danger: false },
+                ActionEntry { id: "wx_refresh".into(), label: "Refresh Forecast".into(), shortcut: None, danger: false },
+            ],
+        };
+
+        let f = self.actions_filter.trim().to_ascii_lowercase();
+        if !f.is_empty() {
+            list.retain(|a| a.label.to_ascii_lowercase().contains(&f));
+        }
+        list
+    }
+
+    pub fn execute_action_menu_index(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let actions = self.build_action_entries();
+        let Some(act) = actions.get(idx).cloned() else {
+            return;
+        };
+        self.actions_open = false;
+        self.actions_filter.clear();
+        self.actions_selected = 0;
+
+        match act.id.as_str() {
+            "open" | "copy" => self.activate_index(self.selected, false, cx),
+            "admin" => self.activate_index(self.selected, true, cx),
+            "pin" => self.toggle_pin_index(self.selected, cx),
+            "reveal" => {
+                if let Some(SearchItem::App(app)) = self.results.get(self.selected).map(|r| &r.item) {
+                    if let LaunchTarget::Path(p) = &app.launch {
+                        let p = p.clone();
+                        self.hide_immediate(cx);
+                        std::thread::spawn(move || indexer::reveal_in_explorer(&p));
+                    }
+                }
+            }
+            "copy_path" => {
+                if let Some(SearchItem::App(app)) = self.results.get(self.selected).map(|r| &r.item) {
+                    let s = match &app.launch {
+                        LaunchTarget::Path(p) => p.display().to_string(),
+                        LaunchTarget::AppsFolder(id) => id.clone(),
+                    };
+                    self.copy_text_and_hint(&s, cx);
+                }
+            }
+            "kill_app" => {
+                if let Some(SearchItem::App(app)) = self.results.get(self.selected).map(|r| &r.item) {
+                    if let LaunchTarget::Path(p) = &app.launch {
+                        if let Some(fname) = p.file_name().map(|n| n.to_string_lossy().to_string()) {
+                            let n = ports::kill_processes_by_name(&fname, false);
+                            self.status_hint = Some((format!("Closed {n} instance(s)"), Instant::now()));
+                            cx.notify();
+                        }
+                    }
+                }
+            }
+            "copy_hex" | "copy_rgb" | "copy_hsl" => {
+                if let Some(SearchItem::Color(c)) = self.results.get(self.selected).map(|r| &r.item) {
+                    let val = match act.id.as_str() {
+                        "copy_rgb" => c.rgb.clone(),
+                        "copy_hsl" => c.hsl.clone(),
+                        _ => c.hex.clone(),
+                    };
+                    self.copy_text_and_hint(&val, cx);
+                }
+            }
+            "storage" => { let _ = self.cmd_tx.try_send(AppCommand::OpenStorage); }
+            "ports" => { let _ = self.cmd_tx.try_send(AppCommand::OpenPorts); }
+            "clipboard" => { let _ = self.cmd_tx.try_send(AppCommand::OpenClipboard); }
+            "timers" => { let _ = self.cmd_tx.try_send(AppCommand::OpenTimers); }
+            "weather" => { let _ = self.cmd_tx.try_send(AppCommand::OpenWeather); }
+            "st_explore" => self.activate_storage_row(self.subview_selected, cx),
+            "st_reveal" => {
+                if let Some(snap) = &self.storage_snapshot {
+                    if let Some(e) = snap.entries.get(self.subview_selected) {
+                        let p = e.path.clone();
+                        std::thread::spawn(move || indexer::reveal_in_explorer(&p));
+                    }
+                }
+            }
+            "st_copy" => {
+                if let Some(snap) = &self.storage_snapshot {
+                    if let Some(e) = snap.entries.get(self.subview_selected) {
+                        let p = e.path.display().to_string();
+                        self.copy_text_and_hint(&p, cx);
+                    }
+                }
+            }
+            "st_back" => self.go_back(cx),
+            "pt_kill" => self.kill_selected_port(self.subview_selected, false, cx),
+            "pt_kill_admin" => self.kill_selected_port(self.subview_selected, true, cx),
+            "pt_copy_pid" => {
+                if let Some(e) = self.filtered_ports_entries().get(self.subview_selected) {
+                    let s = e.pid.to_string();
+                    self.copy_text_and_hint(&s, cx);
+                }
+            }
+            "pt_reveal" => {
+                if let Some(e) = self.filtered_ports_entries().get(self.subview_selected) {
+                    if let Some(p) = ports::query_process_path(e.pid) {
+                        std::thread::spawn(move || indexer::reveal_in_explorer(&p));
+                    }
+                }
+            }
+            "pt_refresh" => self.refresh_ports_data(cx),
+            "cb_paste" => self.activate_clipboard_row(self.subview_selected, false, cx),
+            "cb_pin" => {
+                if let Some(it) = self.filtered_clip_items().get(self.subview_selected) {
+                    let pinned = clipboard::toggle_pin(it.id);
+                    self.clip_items = clipboard::snapshot_items();
+                    self.status_hint = Some((
+                        if pinned { "Pinned snippet".into() } else { "Unpinned".into() },
+                        Instant::now(),
+                    ));
+                    cx.notify();
+                }
+            }
+            "cb_delete" => {
+                if let Some(it) = self.filtered_clip_items().get(self.subview_selected) {
+                    clipboard::delete_item(it.id);
+                    self.clip_items = clipboard::snapshot_items();
+                    self.subview_selected = self.subview_selected.saturating_sub(1);
+                    cx.notify();
+                }
+            }
+            "cb_clear" => {
+                clipboard::clear_unpinned();
+                self.clip_items = clipboard::snapshot_items();
+                self.subview_selected = 0;
+                cx.notify();
+            }
+            "tm_5" => self.start_timer_spec("5m Break", cx),
+            "tm_25" => self.start_timer_spec("25m Focus", cx),
+            "wx_unit" => self.toggle_weather_unit(cx),
+            "wx_refresh" => {
+                let city = self
+                    .weather_data
+                    .as_ref()
+                    .map(|w| w.city.clone())
+                    .unwrap_or_else(|| self.config.weather.default_city.clone());
+                self.fetch_weather_city(city, cx);
+            }
+            _ => {}
+        }
+    }
+
     fn recompute_results(&mut self) {
         self.results = self.search_engine.search(
             &self.query,
@@ -321,7 +971,7 @@ impl LauncherView {
         cx.notify();
     }
 
-    fn activate_index(&mut self, idx: usize, as_admin: bool, cx: &mut Context<Self>) {
+    pub(crate) fn activate_index(&mut self, idx: usize, as_admin: bool, cx: &mut Context<Self>) {
         let Some(result) = self.results.get(idx).cloned() else {
             return;
         };
@@ -332,6 +982,20 @@ impl LauncherView {
                 cx.write_to_clipboard(ClipboardItem::new_string(m.formatted.clone()));
                 self.status_hint = Some((format!("Copied {}", m.formatted), Instant::now()));
                 self.hide_immediate(cx);
+            }
+            SearchItem::Color(c) => {
+                self.pending_power_confirm = None;
+                cx.write_to_clipboard(ClipboardItem::new_string(c.hex.clone()));
+                self.status_hint = Some((format!("Copied {}", c.hex), Instant::now()));
+                self.hide_immediate(cx);
+            }
+            SearchItem::WebBang(b) => {
+                self.pending_power_confirm = None;
+                let url = b.url.clone();
+                self.hide_immediate(cx);
+                std::thread::spawn(move || {
+                    indexer::open_file_in_shell(std::path::Path::new(&url));
+                });
             }
             SearchItem::Command(cmd) => {
                 self.pending_power_confirm = None;
@@ -351,6 +1015,26 @@ impl LauncherView {
                 });
             }
             SearchItem::System(sys) => match sys.kind.clone() {
+                SystemActionKind::OpenStorage => {
+                    self.pending_power_confirm = None;
+                    let _ = self.cmd_tx.try_send(AppCommand::OpenStorage);
+                }
+                SystemActionKind::OpenPorts => {
+                    self.pending_power_confirm = None;
+                    let _ = self.cmd_tx.try_send(AppCommand::OpenPorts);
+                }
+                SystemActionKind::OpenClipboard => {
+                    self.pending_power_confirm = None;
+                    let _ = self.cmd_tx.try_send(AppCommand::OpenClipboard);
+                }
+                SystemActionKind::OpenTimers => {
+                    self.pending_power_confirm = None;
+                    let _ = self.cmd_tx.try_send(AppCommand::OpenTimers);
+                }
+                SystemActionKind::OpenWeather => {
+                    self.pending_power_confirm = None;
+                    let _ = self.cmd_tx.try_send(AppCommand::OpenWeather);
+                }
                 SystemActionKind::ReloadApps => {
                     self.pending_power_confirm = None;
                     self.indexing = true;
@@ -687,6 +1371,140 @@ impl LauncherView {
         let key = ks.key.as_str();
         let mods = ks.modifiers;
 
+        // Global Ctrl+K toggles the filterable Actions menu in any view
+        if key == "k" && mods.control {
+            self.actions_open = !self.actions_open;
+            self.actions_filter.clear();
+            self.actions_selected = 0;
+            cx.notify();
+            return;
+        }
+
+        // Route keys into Actions menu when open
+        if self.actions_open {
+            let acts = self.build_action_entries();
+            match key {
+                "escape" => {
+                    self.actions_open = false;
+                    self.actions_filter.clear();
+                    self.actions_selected = 0;
+                    cx.notify();
+                }
+                "down" => {
+                    if !acts.is_empty() {
+                        self.actions_selected = (self.actions_selected + 1) % acts.len();
+                        cx.notify();
+                    }
+                }
+                "up" => {
+                    if !acts.is_empty() {
+                        self.actions_selected =
+                            (self.actions_selected + acts.len() - 1) % acts.len();
+                        cx.notify();
+                    }
+                }
+                "enter" => {
+                    self.execute_action_menu_index(self.actions_selected, cx);
+                }
+                "backspace" => {
+                    self.actions_filter.pop();
+                    self.actions_selected = 0;
+                    cx.notify();
+                }
+                "space" if !mods.control && !mods.alt && !mods.platform => {
+                    self.actions_filter.push(' ');
+                    self.actions_selected = 0;
+                    cx.notify();
+                }
+                _ if !mods.control && !mods.alt && !mods.platform => {
+                    if let Some(ch_str) = &ks.key_char {
+                        if !ch_str.is_empty() && ch_str.chars().all(|c| !c.is_control()) {
+                            self.actions_filter.push_str(ch_str);
+                            self.actions_selected = 0;
+                            cx.notify();
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        // Sub-view escape/navigation/enter/pin overrides
+        if self.active_view != ActiveView::Home {
+            match key {
+                "escape" => {
+                    self.go_back(cx);
+                    return;
+                }
+                "down" | "up" => {
+                    let delta: isize = if key == "down" { 1 } else { -1 };
+                    let count = match self.active_view {
+                        ActiveView::Storage => self
+                            .storage_snapshot
+                            .as_ref()
+                            .map(|s| s.entries.len().min(12))
+                            .unwrap_or(0),
+                        ActiveView::Ports => self.filtered_ports_entries().len().min(11),
+                        ActiveView::Clipboard => self.filtered_clip_items().len().min(10),
+                        _ => 0,
+                    };
+                    if count > 0 {
+                        self.subview_selected =
+                            ((self.subview_selected as isize + delta).rem_euclid(count as isize))
+                                as usize;
+                        cx.notify();
+                    }
+                    return;
+                }
+                "enter" => {
+                    match self.active_view {
+                        ActiveView::Storage => self.activate_storage_row(self.subview_selected, cx),
+                        ActiveView::Ports => {
+                            self.kill_selected_port(self.subview_selected, mods.shift, cx)
+                        }
+                        ActiveView::Clipboard => {
+                            self.activate_clipboard_row(self.subview_selected, mods.shift, cx)
+                        }
+                        ActiveView::Timers => {
+                            let q = self.query.clone();
+                            self.start_timer_spec(&q, cx);
+                        }
+                        ActiveView::Weather => {
+                            let city = self.query.trim().to_string();
+                            if !city.is_empty() {
+                                self.fetch_weather_city(city, cx);
+                            }
+                        }
+                        ActiveView::Home => {}
+                    }
+                    return;
+                }
+                "tab" if self.active_view == ActiveView::Ports => {
+                    self.set_ports_mode(!self.ports_show_procs, cx);
+                    return;
+                }
+                "p" if mods.control && self.active_view == ActiveView::Clipboard => {
+                    if let Some(it) = self.filtered_clip_items().get(self.subview_selected) {
+                        clipboard::toggle_pin(it.id);
+                        self.clip_items = clipboard::snapshot_items();
+                        cx.notify();
+                    }
+                    return;
+                }
+                "delete" if self.active_view == ActiveView::Clipboard => {
+                    if let Some(it) = self.filtered_clip_items().get(self.subview_selected) {
+                        clipboard::delete_item(it.id);
+                        self.clip_items = clipboard::snapshot_items();
+                        self.subview_selected = self.subview_selected.saturating_sub(1);
+                        cx.notify();
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+
         match key {
             "escape" => {
                 self.hide(cx);
@@ -887,6 +1705,12 @@ impl LauncherView {
                 cx.notify();
                 return;
             }
+            "space" if !mods.control && !mods.alt && !mods.platform => {
+                self.insert_str(" ");
+                self.reset_caret_blink(cx);
+                cx.notify();
+                return;
+            }
             _ => {}
         }
 
@@ -938,6 +1762,8 @@ impl Render for LauncherView {
                     if let Some(hwnd) = self.hwnd {
                         win_window::hide_hwnd(hwnd);
                     }
+                    self.release_transient_caches();
+                    win_window::trim_working_set();
                     (0.0, 8.0)
                 }
             }
@@ -987,6 +1813,40 @@ impl Render for LauncherView {
         } else {
             format!("{} apps", self.apps.len()).into()
         };
+
+        let active_view = self.active_view;
+        let subview_selected = self.subview_selected;
+        let actions_open = self.actions_open;
+        let actions_list = if actions_open {
+            self.build_action_entries()
+        } else {
+            Vec::new()
+        };
+        let actions_selected = self.actions_selected;
+        let actions_filter = self.actions_filter.clone();
+        let placeholder_text: String = match active_view {
+            ActiveView::Home => self.config.search.placeholder.clone(),
+            ActiveView::Storage => "Filter files and folders…".to_string(),
+            ActiveView::Ports => "Filter ports or processes…".to_string(),
+            ActiveView::Clipboard => "Search clipboard history…".to_string(),
+            ActiveView::Timers => "e.g. 15m tea, 90s, 25m focus…".to_string(),
+            ActiveView::Weather => "Search for a city…".to_string(),
+        };
+        let primary_action_label: &'static str = match active_view {
+            ActiveView::Home => match results.get(selected_idx).map(|r| &r.item) {
+                Some(SearchItem::Math(_)) | Some(SearchItem::Color(_)) => "Copy",
+                Some(SearchItem::WebBang(_)) => "Search",
+                Some(SearchItem::Command(_)) => "Run",
+                _ => "Open",
+            },
+            ActiveView::Storage => "Explore",
+            ActiveView::Ports => "Kill",
+            ActiveView::Clipboard => "Paste",
+            ActiveView::Timers => "Start",
+            ActiveView::Weather => "Search",
+        };
+        let view_back = view_weak.clone();
+        let view_actions_btn = view_weak.clone();
 
         let taskbar_hidden = taskbar::is_hidden();
         let keycap_bg: Hsla = Rgba {
@@ -1045,6 +1905,7 @@ impl Render for LauncherView {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .child(
                 div()
+                    .relative()
                     .size_full()
                     .opacity(opacity)
                     .flex()
@@ -1080,7 +1941,28 @@ impl Render for LauncherView {
                             .items_center()
                             .gap(px(10.0))
                             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_input_mouse_down))
-                            .child(
+                            .child(if active_view != ActiveView::Home {
+                                div()
+                                    .id("back-btn")
+                                    .w(px(22.0))
+                                    .h(px(22.0))
+                                    .rounded(px(6.0))
+                                    .bg(theme.surface)
+                                    .border_1()
+                                    .border_color(theme.border_subtle)
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(13.0))
+                                    .text_color(theme.text_secondary)
+                                    .hover(|s| s.text_color(theme.text_primary))
+                                    .on_mouse_down(MouseButton::Left, move |_, _w, cx| {
+                                        let _ = view_back.update(cx, |this, cx| this.go_back(cx));
+                                    })
+                                    .child("‹")
+                                    .into_any_element()
+                            } else {
                                 div()
                                     .w(px(22.0))
                                     .flex()
@@ -1093,8 +1975,9 @@ impl Render for LauncherView {
                                     } else {
                                         theme.text_muted
                                     })
-                                    .child("\u{f002}"),
-                            )
+                                    .child("\u{f002}")
+                                    .into_any_element()
+                            })
                             .child(
                                 div()
                                     .flex_1()
@@ -1160,7 +2043,7 @@ impl Render for LauncherView {
                                             .child(
                                                 div()
                                                     .text_color(theme.text_muted)
-                                                    .child(self.config.search.placeholder.clone()),
+                                                    .child(placeholder_text.clone()),
                                             )
                                     }),
                             )
@@ -1174,96 +2057,224 @@ impl Render for LauncherView {
                                 )
                             }),
                     )
-                    // Results list with subtle scrollbar thumb and bottom fade cue
-                    .child(
-                        div()
-                            .relative()
+                    // Active body: Home list (with Hero Answer/Color card) or rich sub-view
+                    .child(match active_view {
+                        ActiveView::Storage => div()
                             .flex_1()
                             .min_h_0()
                             .overflow_hidden()
-                            .pl(px(7.0))
-                            .pr(px(10.0))
-                            .py(px(6.0))
-                            .child(if result_count == 0 {
-                                div()
-                                    .size_full()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_size(px(12.5))
-                                    .text_color(theme.text_muted)
-                                    .child(if self.indexing {
-                                        "Scanning installed applications…"
-                                    } else {
-                                        "No results"
-                                    })
-                                    .into_any_element()
-                            } else {
-                                let theme_list = theme.clone();
-                                let mono_list = mono_font.clone();
-                                let view_list = view_weak.clone();
-
-                                uniform_list(
-                                    "launcher-results",
-                                    result_count,
-                                    move |range, _window, _cx| {
-                                        range
-                                            .map(|ix| {
-                                                let item = &results[ix];
-                                                let is_sel = ix == selected_idx;
-                                                render_result_row(
-                                                    ix,
-                                                    item,
-                                                    is_sel,
-                                                    pending_confirm.clone(),
-                                                    row_height,
-                                                    &theme_list,
-                                                    &mono_list,
-                                                    keycap_bg,
-                                                    keycap_border,
-                                                    view_list.clone(),
-                                                )
-                                            })
-                                            .collect()
-                                    },
-                                )
-                                .track_scroll(self.scroll_handle.clone())
-                                .size_full()
+                            .child(subviews::render_storage_view(
+                                self.storage_snapshot.as_ref(),
+                                self.storage_scanning,
+                                &self.query,
+                                subview_selected,
+                                &theme,
+                                &mono_font,
+                                view_weak.clone(),
+                            ))
+                            .into_any_element(),
+                        ActiveView::Ports => {
+                            let entries = self.filtered_ports_entries();
+                            div()
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_hidden()
+                                .child(subviews::render_ports_view(
+                                    &entries,
+                                    self.ports_show_procs,
+                                    subview_selected,
+                                    &theme,
+                                    &mono_font,
+                                    view_weak.clone(),
+                                ))
                                 .into_any_element()
-                            })
-                            .when(show_bottom_fade, |el| {
-                                el.child(
+                        }
+                        ActiveView::Clipboard => {
+                            let items = self.filtered_clip_items();
+                            div()
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_hidden()
+                                .child(subviews::render_clipboard_view(
+                                    &items,
+                                    subview_selected,
+                                    &theme,
+                                    &mono_font,
+                                    view_weak.clone(),
+                                ))
+                                .into_any_element()
+                        }
+                        ActiveView::Timers => div()
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_hidden()
+                            .child(subviews::render_timers_view(
+                                &self.timer_store.timers,
+                                &theme,
+                                &mono_font,
+                                view_weak.clone(),
+                            ))
+                            .into_any_element(),
+                        ActiveView::Weather => div()
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_hidden()
+                            .child(subviews::render_weather_view(
+                                self.weather_data.as_ref(),
+                                self.weather_error.as_deref(),
+                                self.weather_loading,
+                                self.weather_fahrenheit,
+                                &theme,
+                                &mono_font,
+                                view_weak.clone(),
+                            ))
+                            .into_any_element(),
+                        ActiveView::Home => {
+                            let hero_el = results.first().and_then(|first| match &first.item {
+                                SearchItem::Math(m) => Some(
+                                    subviews::render_hero_math_card(
+                                        0,
+                                        m,
+                                        selected_idx == 0,
+                                        &theme,
+                                        &mono_font,
+                                        view_weak.clone(),
+                                    )
+                                    .into_any_element(),
+                                ),
+                                SearchItem::Color(c) => Some(
+                                    subviews::render_color_card(
+                                        0,
+                                        c,
+                                        selected_idx == 0,
+                                        &theme,
+                                        &mono_font,
+                                        view_weak.clone(),
+                                    )
+                                    .into_any_element(),
+                                ),
+                                _ => None,
+                            });
+                            let has_hero = hero_el.is_some();
+                            let list_offset = if has_hero { 1 } else { 0 };
+                            let list_count = result_count.saturating_sub(list_offset);
+
+                            div()
+                                .relative()
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_hidden()
+                                .pl(px(10.0))
+                                .pr(px(10.0))
+                                .py(px(6.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .when_some(hero_el, |el, h| el.child(h))
+                                .child(
                                     div()
-                                        .absolute()
-                                        .left_0()
-                                        .right_0()
-                                        .bottom_0()
-                                        .h(px(18.0))
-                                        .bg(linear_gradient(
-                                            180.,
-                                            linear_color_stop(theme.background.opacity(0.0), 0.),
-                                            linear_color_stop(theme.background, 1.),
-                                        )),
+                                        .relative()
+                                        .flex_1()
+                                        .min_h_0()
+                                        .overflow_hidden()
+                                        .child(if list_count == 0 && !has_hero {
+                                            div()
+                                                .size_full()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_size(px(12.5))
+                                                .text_color(theme.text_muted)
+                                                .child(if self.indexing {
+                                                    "Scanning installed applications…"
+                                                } else {
+                                                    "No results"
+                                                })
+                                                .into_any_element()
+                                        } else {
+                                            let theme_list = theme.clone();
+                                            let mono_list = mono_font.clone();
+                                            let view_list = view_weak.clone();
+
+                                            uniform_list(
+                                                "launcher-results",
+                                                list_count,
+                                                move |range, _window, _cx| {
+                                                    range
+                                                        .map(|i| {
+                                                            let ix = i + list_offset;
+                                                            let item = &results[ix];
+                                                            let is_sel = ix == selected_idx;
+                                                            render_result_row(
+                                                                ix,
+                                                                item,
+                                                                is_sel,
+                                                                pending_confirm.clone(),
+                                                                row_height,
+                                                                &theme_list,
+                                                                &mono_list,
+                                                                keycap_bg,
+                                                                keycap_border,
+                                                                view_list.clone(),
+                                                            )
+                                                        })
+                                                        .collect()
+                                                },
+                                            )
+                                            .track_scroll(self.scroll_handle.clone())
+                                            .size_full()
+                                            .into_any_element()
+                                        })
+                                        .when(show_bottom_fade, |el| {
+                                            el.child(
+                                                div()
+                                                    .absolute()
+                                                    .left_0()
+                                                    .right_0()
+                                                    .bottom_0()
+                                                    .h(px(18.0))
+                                                    .bg(linear_gradient(
+                                                        180.,
+                                                        linear_color_stop(
+                                                            theme.background.opacity(0.0),
+                                                            0.,
+                                                        ),
+                                                        linear_color_stop(theme.background, 1.),
+                                                    )),
+                                            )
+                                        })
+                                        .when(is_scrollable, |el| {
+                                            el.child(
+                                                div()
+                                                    .absolute()
+                                                    .right(px(3.5))
+                                                    .top(px(thumb_top))
+                                                    .w(px(3.0))
+                                                    .h(px(thumb_h))
+                                                    .rounded(px(2.0))
+                                                    .bg(theme.text_muted.opacity(0.32)),
+                                            )
+                                        }),
                                 )
-                            })
-                            .when(is_scrollable, |el| {
-                                el.child(
-                                    div()
-                                        .absolute()
-                                        .right(px(3.5))
-                                        .top(px(thumb_top))
-                                        .w(px(3.0))
-                                        .h(px(thumb_h))
-                                        .rounded(px(2.0))
-                                        .bg(theme.text_muted.opacity(0.32)),
-                                )
-                            }),
-                    )
-                    // Ultra-minimal footer aligned to the left vertical grid
+                                .into_any_element()
+                        }
+                    })
+                    // Filterable Ctrl+K Actions menu overlay
+                    .when(actions_open, |el| {
+                        el.child(subviews::render_actions_menu(
+                            &actions_list,
+                            actions_selected,
+                            &actions_filter,
+                            &theme,
+                            &mono_font,
+                            view_weak.clone(),
+                        ))
+                    })
+                    // Switchblade-style footer with primary action + Ctrl+K Actions trigger
                     .child(
                         div()
-                            .h(px(26.0))
-                            .px(px(19.0))
+                            .h(px(32.0))
+                            .px(px(16.0))
                             .bg(theme.surface)
                             .border_t_1()
                             .border_color(theme.border_subtle)
@@ -1277,16 +2288,6 @@ impl Render for LauncherView {
                                     .gap(px(10.0))
                                     .text_size(px(10.5))
                                     .text_color(theme.text_muted)
-                                    .child(footer_hint("↑↓", "Move", keycap_bg, keycap_border, &mono_font, &theme))
-                                    .child(footer_hint("↵", "Open", keycap_bg, keycap_border, &mono_font, &theme))
-                                    .child(footer_hint("Ctrl+P", "Pin", keycap_bg, keycap_border, &mono_font, &theme))
-                                    .child(footer_hint("Esc", "Close", keycap_bg, keycap_border, &mono_font, &theme)),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
                                     .when(taskbar_hidden, |el| {
                                         el.child(
                                             div()
@@ -1309,6 +2310,50 @@ impl Render for LauncherView {
                                             .text_size(px(10.5))
                                             .text_color(theme.text_muted)
                                             .child(status_label),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .text_size(px(10.5))
+                                    .child(footer_hint(
+                                        "↵",
+                                        primary_action_label,
+                                        keycap_bg,
+                                        keycap_border,
+                                        &mono_font,
+                                        &theme,
+                                    ))
+                                    .child(
+                                        div()
+                                            .id("actions-footer-btn")
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .on_mouse_down(MouseButton::Left, move |_, _w, cx| {
+                                                let _ = view_actions_btn.update(cx, |this, cx| {
+                                                    this.actions_open = !this.actions_open;
+                                                    this.actions_filter.clear();
+                                                    this.actions_selected = 0;
+                                                    cx.notify();
+                                                });
+                                            })
+                                            .child(
+                                                div()
+                                                    .text_color(theme.text_secondary)
+                                                    .child("Actions"),
+                                            )
+                                            .child(footer_hint(
+                                                "Ctrl+K",
+                                                "",
+                                                keycap_bg,
+                                                keycap_border,
+                                                &mono_font,
+                                                &theme,
+                                            )),
                                     ),
                             ),
                     ),
@@ -1516,10 +2561,42 @@ fn render_result_row(
                 }
             },
         ),
+        SearchItem::WebBang(b) => (
+            format!("Search {} for \"{}\"", b.bang.name, b.query),
+            Some(b.url.clone()),
+            "Web",
+        ),
+        SearchItem::Color(c) => (
+            c.hex.clone(),
+            Some(format!("{} · {}", c.rgb, c.hsl)),
+            "Color",
+        ),
         SearchItem::Math(_) => unreachable!(),
     };
 
     let icon_el = match &result.item {
+        SearchItem::WebBang(_) => div()
+            .size(px(22.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .font_family(mono_font.clone())
+            .text_size(px(12.5))
+            .text_color(theme.badge_store_text)
+            .child("\u{f002}")
+            .into_any_element(),
+        SearchItem::Color(c) => div()
+            .size(px(18.0))
+            .rounded(px(5.0))
+            .bg(Rgba {
+                r: c.rgba[0],
+                g: c.rgba[1],
+                b: c.rgba[2],
+                a: c.rgba[3],
+            })
+            .border_1()
+            .border_color(theme.border)
+            .into_any_element(),
         SearchItem::Command(_) => div()
             .size(px(22.0))
             .flex()
@@ -1589,6 +2666,11 @@ fn render_result_row(
                     .into_any_element()
             } else {
                 let (glyph, tint) = match sys.kind {
+                    SystemActionKind::OpenStorage => ("\u{f0a0}", theme.badge_store_text),
+                    SystemActionKind::OpenPorts => ("\u{f1e6}", theme.badge_math_text),
+                    SystemActionKind::OpenClipboard => ("\u{f0ea}", theme.accent_secondary),
+                    SystemActionKind::OpenTimers => ("\u{f017}", theme.badge_store_text),
+                    SystemActionKind::OpenWeather => ("\u{f0c2}", theme.badge_store_text),
                     SystemActionKind::Lock => ("\u{f023}", theme.accent_secondary),
                     SystemActionKind::Sleep => ("\u{23fe}", theme.badge_store_text),
                     SystemActionKind::Restart => ("\u{ead2}", theme.badge_system_text),

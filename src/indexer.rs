@@ -72,6 +72,11 @@ impl std::fmt::Debug for IndexedApp {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum SystemActionKind {
+    OpenStorage,
+    OpenPorts,
+    OpenClipboard,
+    OpenTimers,
+    OpenWeather,
     Lock,
     Sleep,
     Restart,
@@ -95,6 +100,36 @@ pub struct SystemAction {
 
 pub fn builtin_system_actions(taskbar_hidden: bool, intercept_win_key: bool) -> Vec<SystemAction> {
     let mut actions = vec![
+        SystemAction {
+            kind: SystemActionKind::OpenStorage,
+            name: "Storage Explorer".to_string(),
+            keywords: "storage disk space sunburst folders files st usage".to_string(),
+            is_power: false,
+        },
+        SystemAction {
+            kind: SystemActionKind::OpenPorts,
+            name: "Ports & Processes".to_string(),
+            keywords: "ports tcp udp kill process pid ram task manager".to_string(),
+            is_power: false,
+        },
+        SystemAction {
+            kind: SystemActionKind::OpenClipboard,
+            name: "Clipboard History".to_string(),
+            keywords: "clipboard history copy paste snippets cb".to_string(),
+            is_power: false,
+        },
+        SystemAction {
+            kind: SystemActionKind::OpenTimers,
+            name: "Timers & Countdowns".to_string(),
+            keywords: "timer countdown pomodoro alarm clock".to_string(),
+            is_power: false,
+        },
+        SystemAction {
+            kind: SystemActionKind::OpenWeather,
+            name: "Weather".to_string(),
+            keywords: "weather forecast temperature rain sun wind".to_string(),
+            is_power: false,
+        },
         SystemAction {
             kind: SystemActionKind::ToggleTaskbar,
             name: if taskbar_hidden {
@@ -589,6 +624,22 @@ pub fn spawn_start_menu_watcher(
             }
         })
         .ok();
+}
+
+/// Reveals a file or folder inside Windows Explorer (`/select,`).
+pub fn reveal_in_explorer(path: &Path) {
+    let args = format!("/select,\"{}\"", path.display());
+    let args_w: Vec<u16> = OsStr::new(&args).encode_wide().chain(Some(0)).collect();
+    unsafe {
+        let _ = ShellExecuteW(
+            None,
+            w!("open"),
+            w!("explorer.exe"),
+            PCWSTR(args_w.as_ptr()),
+            None,
+            SW_SHOWNORMAL,
+        );
+    }
 }
 
 /// Opens a file (e.g. `config.toml`) in the user's default editor.

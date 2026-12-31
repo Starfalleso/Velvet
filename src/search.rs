@@ -3,9 +3,9 @@ use std::sync::Arc;
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config as NucleoConfig, Matcher, Utf32Str};
 
-use crate::config::SearchConfig;
+use crate::config::{SearchConfig, WebBang};
 use crate::indexer::{builtin_system_actions, IndexedApp, SystemAction};
-use crate::math::{self, MathResult};
+use crate::math::{self, ColorResult, MathResult};
 use crate::usage::UsageStore;
 
 #[derive(Debug, Clone)]
@@ -14,8 +14,17 @@ pub struct RunCommand {
 }
 
 #[derive(Debug, Clone)]
+pub struct BangResult {
+    pub bang: WebBang,
+    pub query: String,
+    pub url: String,
+}
+
+#[derive(Debug, Clone)]
 pub enum SearchItem {
     Math(MathResult),
+    Color(ColorResult),
+    WebBang(BangResult),
     Command(RunCommand),
     App(Arc<IndexedApp>),
     System(SystemAction),
@@ -33,6 +42,8 @@ impl SearchResult {
     pub fn title(&self) -> &str {
         match &self.item {
             SearchItem::Math(m) => &m.formatted,
+            SearchItem::Color(c) => &c.hex,
+            SearchItem::WebBang(b) => &b.query,
             SearchItem::Command(c) => &c.command,
             SearchItem::App(a) => &a.name,
             SearchItem::System(s) => &s.name,
@@ -136,6 +147,41 @@ impl SearchEngine {
         }
 
         let mut results = Vec::new();
+
+        // Check custom web search bangs (e.g. "g rust gpui", "gh velvet")
+        if let Some((prefix, rest)) = trimmed.split_once(' ') {
+            let q = rest.trim();
+            if !q.is_empty() {
+                if let Some(bang) = cfg
+                    .bangs
+                    .iter()
+                    .find(|b| b.prefix.eq_ignore_ascii_case(prefix))
+                {
+                    let encoded = q.replace(' ', "+");
+                    let url = bang.url.replace("{query}", &encoded);
+                    results.push(SearchResult {
+                        item: SearchItem::WebBang(BangResult {
+                            bang: bang.clone(),
+                            query: q.to_string(),
+                            url,
+                        }),
+                        score: i64::MAX,
+                        pinned: false,
+                        matched_indices: Vec::new(),
+                    });
+                }
+            }
+        }
+
+        // Check live color converter (#5865F2 or rgb(88, 101, 242))
+        if let Some(col) = math::try_parse_color(trimmed) {
+            results.push(SearchResult {
+                item: SearchItem::Color(col),
+                score: i64::MAX - 1,
+                pinned: false,
+                matched_indices: Vec::new(),
+            });
+        }
 
         if cfg.show_math {
             if let Some(m) = math::try_eval(trimmed) {

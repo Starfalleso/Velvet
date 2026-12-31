@@ -20,6 +20,8 @@ pub struct Config {
     pub hotkeys: HotkeysConfig,
     pub taskbar: TaskbarConfig,
     pub search: SearchConfig,
+    pub clipboard: ClipboardConfig,
+    pub weather: WeatherConfig,
     pub update: UpdateConfig,
     pub theme: ThemeConfig,
 }
@@ -31,9 +33,87 @@ impl Default for Config {
             hotkeys: HotkeysConfig::default(),
             taskbar: TaskbarConfig::default(),
             search: SearchConfig::default(),
+            clipboard: ClipboardConfig::default(),
+            weather: WeatherConfig::default(),
             update: UpdateConfig::default(),
             theme: ThemeConfig::default(),
         }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClipboardConfig {
+    pub enabled: bool,
+    pub max_items: usize,
+    pub ttl_minutes: u64,
+    pub ignored_apps: Vec<String>,
+}
+
+impl Default for ClipboardConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_items: 60,
+            ttl_minutes: 0,
+            ignored_apps: vec![
+                "Bitwarden.exe".to_string(),
+                "KeePass.exe".to_string(),
+                "1Password.exe".to_string(),
+            ],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WeatherConfig {
+    pub default_city: String,
+    pub unit: String,
+    pub api_key: String,
+}
+
+impl Default for WeatherConfig {
+    fn default() -> Self {
+        Self {
+            default_city: String::new(),
+            unit: "C".to_string(),
+            api_key: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebBang {
+    pub prefix: String,
+    pub name: String,
+    pub url: String,
+}
+
+impl WebBang {
+    pub fn defaults() -> Vec<Self> {
+        vec![
+            Self {
+                prefix: "g".to_string(),
+                name: "Google".to_string(),
+                url: "https://www.google.com/search?q={query}".to_string(),
+            },
+            Self {
+                prefix: "gh".to_string(),
+                name: "GitHub".to_string(),
+                url: "https://github.com/search?q={query}".to_string(),
+            },
+            Self {
+                prefix: "yt".to_string(),
+                name: "YouTube".to_string(),
+                url: "https://www.youtube.com/results?search_query={query}".to_string(),
+            },
+            Self {
+                prefix: "r".to_string(),
+                name: "Reddit".to_string(),
+                url: "https://www.reddit.com/search/?q={query}".to_string(),
+            },
+        ]
     }
 }
 
@@ -61,18 +141,20 @@ pub struct WindowConfig {
     pub hide_on_blur: bool,
     pub row_height: f32,
     pub animation_ms: u64,
+    pub monitor: String,
 }
 
 impl Default for WindowConfig {
     fn default() -> Self {
         Self {
-            width: 580.0,
-            max_height: 412.0,
-            top_offset_ratio: 0.22,
-            border_radius: 12.0,
+            width: 680.0,
+            max_height: 492.0,
+            top_offset_ratio: 0.20,
+            border_radius: 14.0,
             hide_on_blur: true,
-            row_height: 40.0,
+            row_height: 42.0,
             animation_ms: 130,
+            monitor: "cursor".to_string(),
         }
     }
 }
@@ -82,6 +164,7 @@ impl Default for WindowConfig {
 pub struct HotkeysConfig {
     pub toggle: String,
     pub intercept_win_key: bool,
+    pub intercept_win_v: bool,
     pub win_key_max_tap_ms: u64,
 }
 
@@ -90,6 +173,7 @@ impl Default for HotkeysConfig {
         Self {
             toggle: "Alt+Space".to_string(),
             intercept_win_key: false,
+            intercept_win_v: false,
             win_key_max_tap_ms: 350,
         }
     }
@@ -120,6 +204,7 @@ pub struct SearchConfig {
     pub index_uwp: bool,
     pub index_start_menu: bool,
     pub placeholder: String,
+    pub bangs: Vec<WebBang>,
 }
 
 impl Default for SearchConfig {
@@ -130,7 +215,8 @@ impl Default for SearchConfig {
             show_system_actions: true,
             index_uwp: true,
             index_start_menu: true,
-            placeholder: "Search apps, calculate, or run actions...".to_string(),
+            placeholder: "Search apps, files, and commands...".to_string(),
+            bangs: WebBang::defaults(),
         }
     }
 }

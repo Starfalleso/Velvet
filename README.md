@@ -54,7 +54,7 @@ cargo build --profile dist
 ```
 The optimized distribution binary is output at `target\dist\velvet.exe` (or `target\release\velvet.exe` for `cargo build --release`).
 
-To build the Windows installer (`dist\Velvet-Setup-0.1.0.exe`) with [Inno Setup 6](https://jrsoftware.org/isinfo.php):
+To build the Windows installer (`dist\Velvet-Setup-2.0.0.exe`) with [Inno Setup 6](https://jrsoftware.org/isinfo.php):
 ```powershell
 ISCC.exe installer\velvet.iss
 ```

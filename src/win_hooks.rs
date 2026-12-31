@@ -61,6 +61,7 @@ const WM_SET_WIN_HOOK: u32 = WM_APP + 2;
 const WM_SYNC_TASKBAR_WATCH: u32 = WM_APP + 3;
 const WM_SET_MOUSE_HOOK: u32 = WM_APP + 4;
 const WM_NOTIFY_UPDATE: u32 = WM_APP + 5;
+const WM_SHOW_NOTIFICATION: u32 = WM_APP + 6;
 
 const MENU_TOGGLE: usize = 1001;
 const MENU_RELOAD: usize = 1002;
@@ -83,7 +84,10 @@ static OTHER_KEY_PRESSED: AtomicBool = AtomicBool::new(false);
 static WIN_DOWN_MS: AtomicU64 = AtomicU64::new(0);
 static MAX_TAP_MS: AtomicU64 = AtomicU64::new(350);
 static INTERCEPT_WIN_ENABLED: AtomicBool = AtomicBool::new(false);
+static INTERCEPT_LONE_WIN_ENABLED: AtomicBool = AtomicBool::new(false);
+static INTERCEPT_WIN_V_ENABLED: AtomicBool = AtomicBool::new(false);
 static ACTIVE_THEME_SLUG: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+static PENDING_NOTIFICATION: OnceLock<Mutex<Option<(String, String)>>> = OnceLock::new();
 
 static HELPER_HWND: AtomicIsize = AtomicIsize::new(0);
 static LAUNCHER_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -123,6 +127,32 @@ pub fn set_launcher_visible(visible: bool) {
 
 pub fn set_max_tap_ms(ms: u64) {
     MAX_TAP_MS.store(ms.max(80), Ordering::Relaxed);
+}
+
+pub fn set_intercept_win_v(enabled: bool) {
+    INTERCEPT_WIN_V_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+pub fn set_intercept_lone_win(enabled: bool) {
+    INTERCEPT_LONE_WIN_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+pub fn show_notification(title: String, body: String) {
+    let lock = PENDING_NOTIFICATION.get_or_init(|| Mutex::new(None));
+    if let Ok(mut g) = lock.lock() {
+        *g = Some((title, body));
+    }
+    let helper = HELPER_HWND.load(Ordering::Relaxed);
+    if helper != 0 {
+        unsafe {
+            let _ = PostMessageW(
+                HWND(helper as *mut _),
+                WM_SHOW_NOTIFICATION,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
 }
 
 pub fn set_active_theme_from_config(theme: &ThemeConfig) {
@@ -195,10 +225,12 @@ impl WinHooksHandle {
 pub fn spawn(config: &Config, tx: Sender<AppCommand>) -> WinHooksHandle {
     let _ = HOOK_TX.set(tx.clone());
     set_max_tap_ms(config.hotkeys.win_key_max_tap_ms);
+    set_intercept_lone_win(config.hotkeys.intercept_win_key);
+    set_intercept_win_v(config.hotkeys.intercept_win_v);
     set_active_theme_from_config(&config.theme);
 
     let hotkey_spec = config.hotkeys.toggle.clone();
-    let intercept_win = config.hotkeys.intercept_win_key;
+    let intercept_win = config.hotkeys.intercept_win_key || config.hotkeys.intercept_win_v;
     let watchdog_ms = config
         .taskbar
         .watchdog_interval_ms
@@ -443,7 +475,11 @@ unsafe extern "system" fn ll_keyboard_proc(
                     let other = OTHER_KEY_PRESSED.swap(false, Ordering::SeqCst);
                     let elapsed = now_ms().saturating_sub(WIN_DOWN_MS.load(Ordering::SeqCst));
 
-                    if was_down && !other && elapsed <= MAX_TAP_MS.load(Ordering::Relaxed) {
+                    if was_down
+                        && !other
+                        && INTERCEPT_LONE_WIN_ENABLED.load(Ordering::Relaxed)
+                        && elapsed <= MAX_TAP_MS.load(Ordering::Relaxed)
+                    {
                         // Inject an unassigned dummy mask key (0xE8) so Windows suppresses
                         // the Start Menu while we still pass the Win keyup through cleanly.
                         inject_dummy_mask_key();
@@ -453,6 +489,17 @@ unsafe extern "system" fn ll_keyboard_proc(
                     }
                 }
             } else if WIN_DOWN.load(Ordering::SeqCst) {
+                if is_down
+                    && vk == 0x56 /* 'V' */
+                    && INTERCEPT_WIN_V_ENABLED.load(Ordering::Relaxed)
+                {
+                    OTHER_KEY_PRESSED.store(true, Ordering::SeqCst);
+                    inject_dummy_mask_key();
+                    if let Some(tx) = HOOK_TX.get() {
+                        let _ = tx.try_send(AppCommand::OpenClipboard);
+                    }
+                    return LRESULT(1);
+                }
                 OTHER_KEY_PRESSED.store(true, Ordering::SeqCst);
             }
         }
@@ -571,6 +618,16 @@ unsafe extern "system" fn helper_wnd_proc(
         }
         WM_SET_MOUSE_HOOK => {
             set_mouse_hook_on_thread(wparam.0 != 0);
+            LRESULT(0)
+        }
+        WM_SHOW_NOTIFICATION => {
+            if let Some((title, body)) = PENDING_NOTIFICATION
+                .get()
+                .and_then(|m| m.lock().ok())
+                .and_then(|mut g| g.take())
+            {
+                show_tray_balloon(hwnd, &title, &body);
+            }
             LRESULT(0)
         }
         WM_NOTIFY_UPDATE => {
